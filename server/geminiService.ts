@@ -10,6 +10,18 @@ function isQuotaError(err: unknown): boolean {
   return lower.includes('quota') || lower.includes('429') || lower.includes('resource_exhausted');
 }
 
+function isTemporaryServiceError(err: unknown): boolean {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    /\b(500|502|503|504)\b/.test(lower) ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('deadline exceeded')
+  );
+}
+
 function isAuthError(err: unknown): boolean {
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -21,26 +33,36 @@ function isAuthError(err: unknown): boolean {
 }
 
 /**
- * Shared server-side content generator with single fallback to gemini-3.1-flash-lite
- * if the primary model temporarily hits rate or quota limits.
+ * Shared server-side content generator with a single fallback when the primary
+ * model hits quota limits or temporary service overload.
  */
 export async function generateContentResilient(
   ai: GoogleGenAI,
-  request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
+  request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  models: { primary?: string; fallback?: string } = {}
 ) {
+  const primaryModel = models.primary ?? MODEL_NAME;
+  const fallbackModel = models.fallback ?? FALLBACK_MODEL_NAME;
+
   try {
     return await ai.models.generateContent({
       ...request,
-      model: MODEL_NAME,
+      model: primaryModel,
     });
   } catch (err) {
-    if (!isQuotaError(err) || isAuthError(err)) {
+    if (
+      ((!isQuotaError(err) && !isTemporaryServiceError(err)) ||
+        isAuthError(err) ||
+        primaryModel === fallbackModel)
+    ) {
       throw err;
     }
-    console.warn(`[gemini] ${MODEL_NAME} quota reached, retrying with ${FALLBACK_MODEL_NAME}`);
+    console.warn(
+      `[gemini] ${primaryModel} temporarily unavailable, retrying with ${fallbackModel}`
+    );
     return await ai.models.generateContent({
       ...request,
-      model: FALLBACK_MODEL_NAME,
+      model: fallbackModel,
     });
   }
 }
@@ -77,6 +99,7 @@ export function getGeminiClient(): GoogleGenAI | null {
   cachedClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: 'v1beta',
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -139,6 +162,13 @@ export function handleApiError(
     res.status(401).json({
       error: 'Gemini API key is invalid or unauthorized. Update GEMINI_API_KEY in Settings > Secrets.',
       code: 'API_KEY_INVALID',
+    });
+    return;
+  }
+  if (isTemporaryServiceError(err)) {
+    res.status(503).json({
+      error: 'The AI service is temporarily busy. Please try again in a moment.',
+      code: 'SERVICE_UNAVAILABLE',
     });
     return;
   }
@@ -255,7 +285,11 @@ export async function generateGroundedChat(params: {
     } catch (searchErr) {
       const msg = searchErr instanceof Error ? searchErr.message : String(searchErr);
       // Re-throw fatal auth/quota errors immediately rather than hiding them
-      if (isAuthError(searchErr) || isQuotaError(searchErr)) {
+      if (
+        isAuthError(searchErr) ||
+        isQuotaError(searchErr) ||
+        isTemporaryServiceError(searchErr)
+      ) {
         throw searchErr;
       }
       console.warn('[chat] Google Search grounding unavailable, retrying standard Gemini:', msg);

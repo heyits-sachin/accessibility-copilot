@@ -8,7 +8,8 @@ import { SignToVoiceIcon, SpeakToSignIcon } from '../../components/VisualIcons';
 import { useSettings } from '../../context/SettingsContext';
 import { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis';
 import { getUiStrings } from '../../i18n/translations';
-import { fetchServerHealth, translateTextToSign } from '../../services/api';
+import { fetchServerHealth } from '../../services/api';
+import { translateSentenceToVerifiedSign } from '../../services/signBridgeService';
 import type { ISLPhraseEntry } from '../../sign/islPhraseLibrary';
 import {
   compileSignSequence,
@@ -145,13 +146,12 @@ export default function TwoWaySignPage() {
       ]);
 
       try {
-        const translated = await translateTextToSign(text, signLanguage, controller.signal);
-        const compiled = compileSignSequence(
-          translated.glossIds,
+        const translated = await translateSentenceToVerifiedSign(
           text,
-          translated.signLanguage,
-          translated.grammarNote
+          signLanguage,
+          controller.signal
         );
+        const compiled = translated.sequence;
 
         if (compiled.items.length === 0) {
           throw new Error(t.twoWay.verifyPhraseError);

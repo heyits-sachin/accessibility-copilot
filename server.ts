@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
+  FALLBACK_MODEL_NAME,
+  MODEL_NAME,
   generateContentResilient,
   generateGroundedChat,
   getGeminiClient,
@@ -180,10 +182,10 @@ async function startServer() {
 
       const modeInstructions =
         visionMode === 'safety'
-          ? 'MODE: SAFETY AWARENESS. Focus strictly on immediate hazards, obstacles in the walking path (chairs, tables, stairs, curbs, poles, hanging objects, vehicles, doorways, people approaching), and uneven surfaces. Start with "Saavdhaan!" / "Caution:" when an obstacle is near.'
+          ? 'MODE: SAFETY AWARENESS. Inspect the visible walking area for clearly evidenced hazards, obstacles, stairs, curbs, hanging objects, vehicles, doorways, approaching people, and uneven surfaces. Do not claim an item blocks the user path unless its position in the image supports that. Put an immediate, clearly visible hazard first.'
           : visionMode === 'explore'
-            ? 'MODE: COMPLETE ACCURATE SCAN. Carefully inspect the entire image and report with maximum accuracy every clearly visible main object, item name/brand/color, exact readable printed text or labels if present, people, and their exact relative position (left, center, right, near, far), starting with any immediate obstacle. Give a clear, natural 3 to 5 sentence spoken report.'
-            : 'MODE: QUICK DESCRIBE. Give a clear, accurate 2 to 3 sentence spoken summary: hazards first, then the exact main objects, readable labels/text, and their relative position.';
+            ? 'MODE: WHOLE-SCENE DESCRIPTION. Systematically inspect the complete frame from left to right and foreground to background. Describe the overall setting only when it is visually clear, then the most important visible objects, people, and obstacles with their image-relative positions. Prioritize a visible hazard, then nearby objects and useful scene details. Give a clear, natural 3 to 5 sentence spoken report.'
+            : 'MODE: QUICK DESCRIBE. Inspect the whole frame and give a clear, accurate 2 to 3 sentence spoken summary: visible hazards first, then the most important objects and their image-relative positions.';
 
       const response = await generateContentResilient(ai, {
         contents: {
@@ -191,21 +193,24 @@ async function startServer() {
             { inlineData: image },
             {
               text: [
-                'You are Vision Assistant in Accessibility Copilot helping a blind or low-vision user understand what is in front of them with maximum factual accuracy.',
+                'You are Vision Assistant in Accessibility Copilot helping a blind or low-vision user understand the camera view. Factual accuracy and clearly stating uncertainty are more important than naming more objects.',
                 languageResponseGuidance(language),
                 modeInstructions,
                 cvContext
-                  ? `On-device COCO-SSD object detections from this exact frame (verify strictly against the actual image before mentioning—never blindly copy a wrong detection, and add any real objects, brands, text, doors, stairs, or signs that COCO-SSD missed):\n${cvContext}`
+                  ? `Unverified on-device COCO-SSD candidate detections for this frame. These labels and box-based positions/proximity estimates can be wrong. Use them only as prompts to re-check the pixels; mention a candidate only if the image clearly confirms it, and ignore any mismatch. The image is the source of truth:\n${cvContext}`
                   : '',
                 isLowLight
                   ? 'NOTE: Local camera telemetry indicates low lighting in this frame—explicitly mention if parts of the scene are too dark to confirm safely.'
                   : '',
                 'STRICT ACCURACY RULES:',
-                '1) State ONLY what is 100% clearly visible in this image. Never guess, invent, or assume unseen items or text.',
-                '2) If an object is held up close to the camera (e.g., bottle, medicine, phone, book, currency, food packet, ID card, laptop), identify it specifically by name, color, and any clearly legible text on it.',
-                '3) Use honest relative positions (directly in front, left, right, near, medium distance, far). Never invent exact measurements in metres or feet.',
-                '4) If parts of the image are blurry, dark, or out of focus, honestly say so and suggest holding the camera steady.',
-                '5) Plain spoken text ONLY — no emojis, no markdown asterisks, no bullet symbols.',
+                '1) Use only evidence visible in this frame. Never infer an unseen object, a person’s identity, intent, or activity.',
+                '2) Name an object specifically only when its visual shape/details support that label. If uncertain, use a broader label or say it is unclear rather than guessing.',
+                '3) Report position relative to the image (left, center, right; foreground or background). Do not present heuristic box size as a measured distance or assert the user’s body-relative direction.',
+                '4) Mention color, brand, quantity, or printed text only when clearly visible. Quote text only when legible; otherwise say it cannot be read.',
+                '5) Describe a walking-path obstacle or safety hazard only when its placement and appearance in the frame support that conclusion.',
+                '6) If something is small, partly hidden, blurred, or poorly lit, state that uncertainty and do not fill in missing details.',
+                '7) Do not repeat low-confidence candidates as facts. Avoid redundant object lists; report the most useful confirmed details.',
+                '8) Plain spoken text only: no emojis, markdown, or bullet symbols.',
               ]
                 .filter(Boolean)
                 .join('\n'),
@@ -220,7 +225,7 @@ async function startServer() {
             properties: {
               description: {
                 type: Type.STRING,
-                description: 'Concise, safety-first spoken description of the scene.',
+                description: 'Accurate whole-frame spoken description with image-relative locations; explicitly qualify uncertain details.',
               },
               safetyAlerts: {
                 type: Type.ARRAY,
@@ -308,7 +313,7 @@ async function startServer() {
           ],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1004,6 +1009,9 @@ async function startServer() {
             required: ['recognized', 'confidence', 'message', 'glosses', 'nonManualCues'],
           },
         },
+      }, {
+        primary: FALLBACK_MODEL_NAME,
+        fallback: MODEL_NAME,
       });
 
       const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
@@ -1093,32 +1101,30 @@ async function startServer() {
             ? 'Warm, clear, natural Indian speaker reading conversational Hinglish smoothly with authentic Indian pronunciation.'
             : 'Warm, clear, articulate Indian English (en-IN) accessibility narrator speaking at a calm, steady pace.';
 
-      const response = await ai.models.generateContent({
+      const response = await ai.interactions.create({
         model: 'gemini-3.8-flash-lite-tts',
-        contents: [
+        input: [
           {
-            role: 'user',
-            parts: [
+            type: 'user_input',
+            content: [
               {
+                type: 'text',
                 text: clippedText,
-                speechMetadata: {
+                annotations: [{
+                  type: 'speech_metadata',
                   style: stylePrompt,
-                },
-              } as never,
+                }],
+              },
             ],
           },
         ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
-            },
-          },
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [{ voice: voiceName }],
         },
       });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      const base64Audio = response.output_audio?.data;
       if (!base64Audio) {
         res.status(502).json({
           error: 'Could not generate spoken audio right now. Please try again.',
@@ -1129,7 +1135,7 @@ async function startServer() {
 
       const payload = {
         audioBase64: base64Audio,
-        mimeType: 'audio/wav',
+        mimeType: response.output_audio?.mime_type ?? 'audio/wav',
         voiceName,
       };
 

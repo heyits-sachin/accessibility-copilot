@@ -15,17 +15,57 @@ export interface UnifiedSignTranslationResult {
   usedFallbackNotice?: string;
 }
 
+type CuratedSignMatch = NonNullable<ReturnType<typeof matchCuratedSignPhrase>>;
+
+function normalizeCuratedMatchText(text: string): string {
+  return text.toLowerCase().replace(/[?!.,।]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function isExactCuratedMatch(input: string, match: CuratedSignMatch): boolean {
+  const normalizedInput = normalizeCuratedMatchText(input);
+  return match.phrase.matchPatterns.some(
+    (pattern) => normalizeCuratedMatchText(pattern) === normalizedInput
+  );
+}
+
+function createCuratedResult(
+  clean: string,
+  signLanguage: SignLanguageCode,
+  match: CuratedSignMatch
+): UnifiedSignTranslationResult {
+  const sequence = compileSignSequence(
+    match.glossIds,
+    clean,
+    signLanguage,
+    match.explanation
+  );
+  return {
+    sequence,
+    response: {
+      signLanguage,
+      originalText: clean,
+      glossIds: match.glossIds,
+      grammarNote: match.explanation,
+      semanticSummary: match.phrase.label,
+      unsupportedConcepts: [],
+      nonManualMarker: 'neutral',
+      source: 'verified-direct',
+    },
+    unsupportedConcepts: [],
+    semanticSummary: match.phrase.label,
+  };
+}
+
 /**
  * Shared Free-Form Text/Speech -> Sign Language Translation Service.
  * Used across Universal AI Chatbot ("Show in Sign Language"), Free-Form Sign Communication,
  * Two-Way Sign Bridge, and 3D Avatar Studio so sign translation logic is never duplicated.
  *
  * Pipeline:
- * 1) Full-sentence semantic & grammatical translation via server-side Gemini (/api/sign/translate-text)
- *    for ANY arbitrary English, Hindi, or Hinglish sentence.
+ * 1) Exact curated phrases use verified local sequences; arbitrary English, Hindi, or Hinglish
+ *    sentences use full-sentence semantic & grammatical translation via server-side Gemini.
  * 2) Compiles ONLY verified dictionary entries + explicit A-Z fingerspelling (never fabricates signs).
- * 3) If an exact curated phrase matches and the server is offline/unconfigured, allows honest
- *    curated verified playback while reporting the network/API limitation clearly.
+ * 3) Reports API errors for arbitrary sentences instead of silently substituting an approximate phrase.
  */
 export async function translateSentenceToVerifiedSign(
   sentence: string,
@@ -37,61 +77,35 @@ export async function translateSentenceToVerifiedSign(
     throw new Error('Please enter or speak a sentence to translate into sign language.');
   }
 
-  try {
-    const res = await translateTextToSign(clean, signLanguage, signal);
-    const sequence = compileSignSequence(
-      res.glossIds,
-      clean,
-      signLanguage,
-      res.grammarNote
-    );
+  const curatedMatch = matchCuratedSignPhrase(clean, signLanguage);
+  const exactCuratedMatch =
+    curatedMatch && isExactCuratedMatch(clean, curatedMatch) ? curatedMatch : null;
 
-    const unsupported = Array.from(
-      new Set([
-        ...(res.unsupportedConcepts ?? []),
-        ...sequence.unmappedTokens,
-      ])
-    );
-
-    return {
-      sequence,
-      response: res,
-      unsupportedConcepts: unsupported,
-      semanticSummary: res.semanticSummary || clean,
-    };
-  } catch (err) {
-    // Only use exact curated verified match if server is unreachable, and surface honest notice
-    const exactCurated = matchCuratedSignPhrase(clean, signLanguage);
-    if (exactCurated && clean.length <= 42) {
-      const sequence = compileSignSequence(
-        exactCurated.glossIds,
-        clean,
-        signLanguage,
-        exactCurated.explanation
-      );
-      return {
-        sequence,
-        response: {
-          signLanguage,
-          originalText: clean,
-          glossIds: exactCurated.glossIds,
-          grammarNote: exactCurated.explanation,
-          semanticSummary: exactCurated.phrase.label,
-          unsupportedConcepts: [],
-          nonManualMarker: 'neutral',
-          source: 'verified-direct',
-        },
-        unsupportedConcepts: [],
-        semanticSummary: exactCurated.phrase.label,
-        usedFallbackNotice:
-          'Live AI translator was unavailable, so the exact verified starter phrase was played.',
-      };
-    }
-
-    throw err instanceof Error
-      ? err
-      : new Error('Unable to translate this sentence into sign language right now.');
+  if (exactCuratedMatch) {
+    return createCuratedResult(clean, signLanguage, exactCuratedMatch);
   }
+
+  const res = await translateTextToSign(clean, signLanguage, signal);
+  const sequence = compileSignSequence(
+    res.glossIds,
+    clean,
+    signLanguage,
+    res.grammarNote
+  );
+
+  const unsupported = Array.from(
+    new Set([
+      ...(res.unsupportedConcepts ?? []),
+      ...sequence.unmappedTokens,
+    ])
+  );
+
+  return {
+    sequence,
+    response: res,
+    unsupportedConcepts: unsupported,
+    semanticSummary: res.semanticSummary || clean,
+  };
 }
 
 const PENDING_SIGN_STORAGE_KEY = 'accessibility_copilot_pending_sign_text_v1';

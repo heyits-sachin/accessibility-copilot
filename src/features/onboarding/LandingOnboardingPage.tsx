@@ -24,6 +24,7 @@ import {
   type SpeechSessionHandle,
 } from '../../services/speechService';
 import {
+  isAssistantSpeechEcho,
   matchStartupVoiceOption,
   STARTUP_ASSISTANT_OPTIONS,
   STARTUP_VOICE_PROMPT,
@@ -69,6 +70,7 @@ export default function LandingOnboardingPage() {
   const shouldKeepListeningRef = useRef(false);
   const restartListeningTimerRef = useRef<number | null>(null);
   const assistantSpeakingRef = useRef(false);
+  const assistantSpeechTextRef = useRef('');
   const startListeningRef = useRef<() => void>(() => {});
   const speakStartupGreetingRef = useRef<() => void>(() => {});
   const { speak, stop: stopSpeech } = speech;
@@ -91,6 +93,7 @@ export default function LandingOnboardingPage() {
       stopMic();
       stopSpeech();
       assistantSpeakingRef.current = false;
+      assistantSpeechTextRef.current = '';
 
       const confirmLine = option.confirmation[activeLang];
       setAssistantFeedback(confirmLine);
@@ -155,16 +158,19 @@ export default function LandingOnboardingPage() {
       setAssistantFeedback(clarifyMsg);
       if (settings.voiceAssistantEnabled) {
         assistantSpeakingRef.current = true;
+        assistantSpeechTextRef.current = clarifyMsg;
         void speak(clarifyMsg, {
           language: settings.speechLanguage,
           id: 'startup-clarify',
           onEnd: () => {
             assistantSpeakingRef.current = false;
+            assistantSpeechTextRef.current = '';
             if (!micRef.current) startListeningRef.current();
           },
         }).then((started) => {
           if (!started && !isUnmountedRef.current) {
             assistantSpeakingRef.current = false;
+            assistantSpeechTextRef.current = '';
             if (!micRef.current) startListeningRef.current();
           }
         });
@@ -196,11 +202,18 @@ export default function LandingOnboardingPage() {
       },
       onFinal: (finalTranscript) => {
         if (isUnmountedRef.current) return;
-        if (
-          assistantSpeakingRef.current &&
-          !isShortStartupSelection(finalTranscript)
-        ) {
-          return;
+        if (assistantSpeakingRef.current) {
+          const matched = matchStartupVoiceOption(finalTranscript);
+          if (!matched) return;
+          if (
+            !isShortStartupSelection(finalTranscript) &&
+            isAssistantSpeechEcho(
+              finalTranscript,
+              assistantSpeechTextRef.current
+            )
+          ) {
+            return;
+          }
         }
         handleUserReply(finalTranscript);
       },
@@ -251,11 +264,13 @@ export default function LandingOnboardingPage() {
 
     const promptText = STARTUP_VOICE_PROMPT[activeLang];
     assistantSpeakingRef.current = true;
+    assistantSpeechTextRef.current = promptText;
     const ok = await speak(promptText, {
       language: settings.speechLanguage,
       id: 'startup-voice-greeting',
       onEnd: () => {
         assistantSpeakingRef.current = false;
+        assistantSpeechTextRef.current = '';
         if (
           !isUnmountedRef.current &&
           !isNavigatingRef.current &&
@@ -268,6 +283,7 @@ export default function LandingOnboardingPage() {
 
     if (!ok && !isUnmountedRef.current) {
       assistantSpeakingRef.current = false;
+      assistantSpeechTextRef.current = '';
       setNeedsGestureUnlock(true);
     }
   }, [

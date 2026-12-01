@@ -38,6 +38,7 @@ import {
 } from '../i18n/translations.ts';
 import {
   buildVisionSpokenReport,
+  isAssistantSpeechEcho,
   matchStartupVoiceOption,
   matchVisionVoiceCommand,
   STARTUP_ASSISTANT_OPTIONS,
@@ -381,18 +382,23 @@ test('Startup voice assistant matches all 3 options cleanly in Hinglish, Hindi, 
   assert.equal(matchStartupVoiceOption('मुझे अपने आसपास की चीज़ें देखनी हैं')?.route, '/vision');
   assert.equal(matchStartupVoiceOption('pehla')?.route, '/vision');
   assert.equal(matchStartupVoiceOption('1')?.route, '/vision');
+  assert.equal(matchStartupVoiceOption('I am blind and need help')?.route, '/vision');
+  assert.equal(matchStartupVoiceOption('mujhe dekhne mein problem hai')?.route, '/vision');
 
   // Option 2 -> Hearing & Speech (Two-Way)
   assert.equal(matchStartupVoiceOption('mujhe sunne aur bolne me pareshani hai')?.route, '/two-way');
   assert.equal(matchStartupVoiceOption('सुनने और बोलने में परेशानी है')?.route, '/two-way');
   assert.equal(matchStartupVoiceOption('dusra')?.route, '/two-way');
   assert.equal(matchStartupVoiceOption('2')?.route, '/two-way');
+  assert.equal(matchStartupVoiceOption('I am hard of hearing')?.route, '/two-way');
+  assert.equal(matchStartupVoiceOption('mujhe sunne mein problem hai')?.route, '/two-way');
 
   // Option 3 -> Dyslexia (Reading)
   assert.equal(matchStartupVoiceOption('likhne aur samajhne me problem aati hai')?.route, '/reading');
   assert.equal(matchStartupVoiceOption('लिखने और समझने में समस्या है')?.route, '/reading');
   assert.equal(matchStartupVoiceOption('tisra')?.route, '/reading');
   assert.equal(matchStartupVoiceOption('3')?.route, '/reading');
+  assert.equal(matchStartupVoiceOption('I need help reading')?.route, '/reading');
 
   // Unrecognized utterance does not redirect blindly
   assert.equal(matchStartupVoiceOption('kal ka mausam kaisa rahega'), null);
@@ -415,10 +421,32 @@ test('Startup voice greeting names all three assistance categories without speak
   assert.doesNotMatch(STARTUP_VOICE_PROMPT.english, /\b(one|two|three|first|second|third)\b/i);
 });
 
+test('Assistant echo filtering preserves distinct spoken preferences', () => {
+  const prompt = STARTUP_VOICE_PROMPT.english;
+  assert.equal(isAssistantSpeechEcho('blind', prompt), true);
+  assert.equal(isAssistantSpeechEcho('Vision support can help', prompt), true);
+  assert.equal(isAssistantSpeechEcho('I am blind and need help', prompt), false);
+  assert.equal(isAssistantSpeechEcho('I need help reading', prompt), false);
+  assert.equal(
+    isAssistantSpeechEcho(
+      'scan your surroundings',
+      'You asked to scan your surroundings. Based on the scan: a chair is in front.'
+    ),
+    true
+  );
+  assert.equal(
+    isAssistantSpeechEcho('what is this', 'A blue bottle is directly in front of you.'),
+    false
+  );
+});
+
 test('Vision voice command matcher and spoken report echo user request cleanly without emojis', () => {
   assert.equal(matchVisionVoiceCommand('scan karo', 'hinglish').type, 'scan');
   assert.equal(matchVisionVoiceCommand('Scan.', 'english').type, 'scan');
   assert.equal(matchVisionVoiceCommand('Please scan now!', 'english').type, 'scan');
+  assert.equal(matchVisionVoiceCommand('scan this', 'english').type, 'scan');
+  assert.equal(matchVisionVoiceCommand('scan this object', 'english').type, 'scan');
+  assert.equal(matchVisionVoiceCommand('इसे स्कैन करो', 'hindi').type, 'scan');
   assert.equal(matchVisionVoiceCommand('mere saamne kya hai', 'hinglish').type, 'scan');
   assert.equal(matchVisionVoiceCommand('ye kya hai', 'hinglish').type, 'scan');
   assert.equal(matchVisionVoiceCommand('what is this?', 'english').type, 'scan');

@@ -36,7 +36,6 @@ import {
 import {
   detectObjectsLocally,
   estimateFrameBrightness,
-  loadLocalObjectDetector,
 } from '../../services/visionCvService';
 import {
   analyzeDetectedObjects,
@@ -50,7 +49,7 @@ import {
   type SpeechSessionHandle,
 } from '../../services/speechService';
 import {
-  buildVisionSpokenReport,
+  isAssistantSpeechEcho,
   matchVisionVoiceCommand,
   VISION_ENTRY_PROMPTS,
 } from '../../utils/voiceAssistantLogic';
@@ -59,9 +58,14 @@ interface SimpleScanResult {
   requestedText: string;
   isSpecificQuestion: boolean;
   description: string;
-  spokenReport: string;
   safetyAlerts: string[];
   uncertainNote?: string;
+}
+
+interface LocalVisionAnalysis {
+  context: string;
+  fallbackText: string;
+  safetyAlerts: string[];
 }
 
 export default function VisionAssistantPage() {
@@ -94,6 +98,8 @@ export default function VisionAssistantPage() {
   const micSessionIdRef = useRef(0);
   const restartListeningTimerRef = useRef<number | null>(null);
   const assistantSpeakingRef = useRef(false);
+  const assistantSpeechTextRef = useRef('');
+  const assistantSpeechRequestIdRef = useRef(0);
   const ignoreSpeechUntilRef = useRef(0);
   const cameraActiveRef = useRef(false);
   const uploadedPreviewRef = useRef<string | null>(null);
@@ -101,6 +107,8 @@ export default function VisionAssistantPage() {
   const isUnmountedRef = useRef(false);
   const hasSpokenEntryRef = useRef(false);
   const scanInFlightRef = useRef(false);
+  const scanRequestIdRef = useRef(0);
+  const scanAbortControllerRef = useRef<AbortController | null>(null);
 
   const stopMic = useCallback(() => {
     shouldKeepListeningRef.current = false;
@@ -168,20 +176,24 @@ export default function VisionAssistantPage() {
 
   const speakAndResume = useCallback(
     (text: string, id: string) => {
+      const speechRequestId = ++assistantSpeechRequestIdRef.current;
       assistantSpeakingRef.current = true;
+      assistantSpeechTextRef.current = text;
       void speech
         .speak(text, {
           language: settings.speechLanguage,
           id,
           onEnd: () => {
+            if (speechRequestId !== assistantSpeechRequestIdRef.current) return;
             assistantSpeakingRef.current = false;
             ignoreSpeechUntilRef.current = Date.now() + 500;
             resumeVoiceAssistant();
           },
         })
         .then((started) => {
-          if (!started) {
+          if (!started && speechRequestId === assistantSpeechRequestIdRef.current) {
             assistantSpeakingRef.current = false;
+            assistantSpeechTextRef.current = '';
             ignoreSpeechUntilRef.current = Date.now() + 500;
             resumeVoiceAssistant();
           }
@@ -190,12 +202,29 @@ export default function VisionAssistantPage() {
     [resumeVoiceAssistant, settings.speechLanguage, speech]
   );
 
+  const stopAssistantSpeech = useCallback(() => {
+    assistantSpeechRequestIdRef.current += 1;
+    speech.stop();
+    assistantSpeakingRef.current = false;
+    assistantSpeechTextRef.current = '';
+    ignoreSpeechUntilRef.current = 0;
+  }, [speech]);
+
   const performScan = useCallback(
     async (customQuestion?: string) => {
-      if (scanInFlightRef.current || isUnmountedRef.current) return;
+      if (isUnmountedRef.current) return;
+
+      const requestId = ++scanRequestIdRef.current;
+      scanAbortControllerRef.current?.abort();
+      const controller = new AbortController();
+      scanAbortControllerRef.current = controller;
+      stopAssistantSpeech();
 
       const { dataUrl, isLowLight, sourceEl } = captureCurrentImage();
       if (!dataUrl) {
+        scanInFlightRef.current = false;
+        scanAbortControllerRef.current = null;
+        setIsScanning(false);
         const noImgMsg =
           activeLang === 'hindi'
             ? 'कैमरा या फोटो तैयार नहीं है। कृपया कैमरा चालू करें या फोटो अपलोड करें।'
@@ -212,9 +241,8 @@ export default function VisionAssistantPage() {
       }
 
       scanInFlightRef.current = true;
-      speech.stop();
-      assistantSpeakingRef.current = false;
       setScanError(null);
+      setScanResult(null);
       setIsScanning(true);
 
       const trimmedQ = (customQuestion ?? questionText).trim();
@@ -227,37 +255,9 @@ export default function VisionAssistantPage() {
             : 'Aas-paas ki cheezein scan karein';
       const requestedText = isSpecificQuestion ? trimmedQ : defaultRequestLabel;
 
-      const scanningVoiceNote =
-        activeLang === 'hindi'
-          ? 'स्कैन हो रहा है, कृपया कैमरा स्थिर रखें।'
-          : activeLang === 'english'
-            ? 'Scanning now, please hold steady.'
-            : 'Scan ho raha hai, kripya camera seedha rakhein.';
-
-      if (settings.voiceAssistantEnabled || settings.autoSpeak) {
-        assistantSpeakingRef.current = true;
-        void speech.speak(scanningVoiceNote, {
-          language: settings.speechLanguage,
-          id: 'vision-scanning-status',
-          onEnd: () => {
-            assistantSpeakingRef.current = false;
-            ignoreSpeechUntilRef.current = Date.now() + 500;
-          },
-        }).then((started) => {
-          if (!started) {
-            assistantSpeakingRef.current = false;
-            ignoreSpeechUntilRef.current = Date.now() + 500;
-          }
-        });
-      }
-
-      // Run optional local CV detection in parallel for spatial grounding & offline fallback
-      let cvContext = '';
-      let localFallbackText = '';
-      let localAlerts: string[] = [];
-
-      try {
-        if (sourceEl) {
+      const localVisionPromise = (async (): Promise<LocalVisionAnalysis | null> => {
+        if (!sourceEl) return null;
+        try {
           const width =
             sourceEl instanceof HTMLVideoElement
               ? sourceEl.videoWidth
@@ -266,83 +266,95 @@ export default function VisionAssistantPage() {
             sourceEl instanceof HTMLVideoElement
               ? sourceEl.videoHeight
               : sourceEl.naturalHeight;
-          if (width > 0 && height > 0) {
-            const cvRun = await detectObjectsLocally(sourceEl, 10, 0.42);
-            const analyzed = analyzeDetectedObjects(cvRun.detections, width, height);
-            if (analyzed.length > 0) {
-              cvContext = formatDetectionsForPrompt(analyzed);
-              const cvSummary = buildSpokenCvSummary(analyzed, settings.aiLanguage);
-              localFallbackText = cvSummary.text;
-              localAlerts = cvSummary.alerts;
-            }
-          }
+          if (width <= 0 || height <= 0) return null;
+
+          const cvRun = await detectObjectsLocally(sourceEl, 10, 0.5);
+          const analyzed = analyzeDetectedObjects(cvRun.detections, width, height, 0.5);
+
+          const summary = buildSpokenCvSummary(analyzed, settings.aiLanguage);
+          return {
+            context: formatDetectionsForPrompt(analyzed),
+            fallbackText: analyzed.length > 0 ? summary.text : '',
+            safetyAlerts: summary.alerts,
+          };
+        } catch {
+          return null;
         }
-      } catch {
-        // Local CV model is optional enhancement; Gemini handles primary high-accuracy vision
-      }
+      })();
+      const isCurrentRequest = () =>
+        requestId === scanRequestIdRef.current &&
+        !controller.signal.aborted &&
+        !isUnmountedRef.current;
 
       try {
         let description = '';
         let safetyAlerts: string[] = [];
         let uncertainNote: string | undefined;
+        const localVisionForPrompt = isSpecificQuestion
+          ? null
+          : await Promise.race([
+              localVisionPromise,
+              new Promise<null>((resolve) => {
+                window.setTimeout(() => resolve(null), 300);
+              }),
+            ]);
+        if (!isCurrentRequest()) return;
 
         if (isSpecificQuestion) {
-          const res = await askAboutScene(dataUrl, trimmedQ, settings.aiLanguage);
+          const res = await askAboutScene(
+            dataUrl,
+            trimmedQ,
+            settings.aiLanguage,
+            controller.signal
+          );
           description = res.answer.trim();
         } else {
           const res = await describeScene(dataUrl, settings.aiLanguage, {
             mode: 'explore',
-            cvContext,
+            cvContext: localVisionForPrompt?.context ?? '',
             isLowLight,
+            signal: controller.signal,
           });
           description = res.description.trim();
           safetyAlerts = res.safetyAlerts ?? [];
           uncertainNote = res.uncertainNote;
         }
 
-        const spokenReport = buildVisionSpokenReport({
-          userRequest: requestedText,
-          isSpecificQuestion,
-          description,
-          language: activeLang,
-        });
-
-        if (!isUnmountedRef.current) {
+        if (isCurrentRequest()) {
           setScanResult({
             requestedText,
             isSpecificQuestion,
             description,
-            spokenReport,
             safetyAlerts,
             uncertainNote,
           });
           setQuestionText('');
           if (settings.voiceAssistantEnabled || settings.autoSpeak) {
-            speakAndResume(spokenReport, 'vision-scan-result');
+            speakAndResume(description, 'vision-scan-result');
           }
         }
       } catch (err) {
-        // Graceful fallback to on-device CV if available
-        if (localFallbackText) {
-          const spokenReport = buildVisionSpokenReport({
-            userRequest: requestedText,
+        if (!isCurrentRequest()) return;
+
+        const localFallback = await Promise.race([
+          localVisionPromise,
+          new Promise<null>((resolve) => {
+            window.setTimeout(() => resolve(null), 750);
+          }),
+        ]);
+        if (!isCurrentRequest()) return;
+
+        if (localFallback?.fallbackText) {
+          setScanResult({
+            requestedText,
             isSpecificQuestion,
-            description: localFallbackText,
-            language: activeLang,
+            description: localFallback.fallbackText,
+            safetyAlerts: localFallback.safetyAlerts,
           });
-          if (!isUnmountedRef.current) {
-            setScanResult({
-              requestedText,
-              isSpecificQuestion,
-              description: localFallbackText,
-              spokenReport,
-              safetyAlerts: localAlerts,
-            });
-            if (settings.voiceAssistantEnabled || settings.autoSpeak) {
-              speakAndResume(spokenReport, 'vision-scan-fallback');
-            }
+          if (settings.voiceAssistantEnabled || settings.autoSpeak) {
+            speakAndResume(localFallback.fallbackText, 'vision-scan-fallback');
           }
-        } else if (!isUnmountedRef.current) {
+        } else {
           const fallbackErr =
             err instanceof Error
               ? err.message
@@ -359,8 +371,11 @@ export default function VisionAssistantPage() {
           }
         }
       } finally {
-        scanInFlightRef.current = false;
-        if (!isUnmountedRef.current) {
+        if (requestId === scanRequestIdRef.current) {
+          scanInFlightRef.current = false;
+          scanAbortControllerRef.current = null;
+        }
+        if (requestId === scanRequestIdRef.current && !isUnmountedRef.current) {
           setIsScanning(false);
         }
       }
@@ -375,7 +390,7 @@ export default function VisionAssistantPage() {
       settings.voiceAssistantEnabled,
       resumeVoiceAssistant,
       speakAndResume,
-      speech,
+      stopAssistantSpeech,
     ]
   );
 
@@ -401,22 +416,23 @@ export default function VisionAssistantPage() {
         }
       },
       onFinal: (finalText) => {
-        if (
-          isUnmountedRef.current ||
-          scanInFlightRef.current ||
-          assistantSpeakingRef.current ||
-          Date.now() < ignoreSpeechUntilRef.current
-        ) return;
+        if (isUnmountedRef.current) return;
         const intent = matchVisionVoiceCommand(finalText, activeLang);
+        if (
+          (assistantSpeakingRef.current ||
+            Date.now() < ignoreSpeechUntilRef.current) &&
+          isAssistantSpeechEcho(finalText, assistantSpeechTextRef.current)
+        ) {
+          return;
+        }
 
         if (intent.type === 'stop') {
-          speech.stop();
-          assistantSpeakingRef.current = false;
+          stopAssistantSpeech();
           return;
         }
         if (intent.type === 'repeat') {
-          if (scanResult?.spokenReport) {
-            speakAndResume(scanResult.spokenReport, 'vision-repeat');
+          if (scanResult?.description) {
+            speakAndResume(scanResult.description, 'vision-repeat');
           } else {
             resumeVoiceAssistant();
           }
@@ -463,12 +479,20 @@ export default function VisionAssistantPage() {
     scanResult,
     settings.speechLanguage,
     speakAndResume,
-    speech,
+    stopAssistantSpeech,
   ]);
 
   useEffect(() => {
     resumeVoiceAssistantRef.current = startVoiceListen;
   }, [startVoiceListen]);
+
+  useEffect(() => {
+    if (settings.voiceAssistantEnabled && micSupported) {
+      resumeVoiceAssistantRef.current();
+    } else {
+      stopMic();
+    }
+  }, [micSupported, settings.voiceAssistantEnabled, stopMic]);
 
   const startCamera = useCallback(
     async (mode: CameraFacingMode = 'environment', preferredDeviceId?: string) => {
@@ -518,35 +542,35 @@ export default function VisionAssistantPage() {
           }
         }
 
-        // Preload local object detector silently in background
-        void loadLocalObjectDetector().catch(() => {});
-
-        // Speak immediate entry instruction when Vision opens with live camera
+        // Check the live frame first, while voice recognition remains active.
         if (!hasSpokenEntryRef.current && settings.voiceAssistantEnabled) {
           hasSpokenEntryRef.current = true;
-          void speech.speak(VISION_ENTRY_PROMPTS.cameraReady[activeLang], {
-            language: settings.speechLanguage,
-            id: 'vision-entry-prompt',
-            onEnd: () => {
-              if (
-                !isUnmountedRef.current &&
-                settings.voiceAssistantEnabled &&
-                micSupported &&
-                !scanInFlightRef.current
-              ) {
-                resumeVoiceAssistantRef.current();
-              }
-            },
-          }).then((started) => {
-            if (
-              !started &&
-              !isUnmountedRef.current &&
-              settings.voiceAssistantEnabled &&
-              micSupported
-            ) {
-              resumeVoiceAssistantRef.current();
+          const scanIdAtCheckStart = scanRequestIdRef.current;
+          let objectDetected: boolean | null = null;
+          const video = videoRef.current;
+          if (video && video.videoWidth > 0) {
+            try {
+              const detection = await detectObjectsLocally(video, 10, 0.5);
+              objectDetected = detection.detections.length > 0;
+            } catch {
+              objectDetected = null;
             }
-          });
+          }
+
+          if (
+            isUnmountedRef.current ||
+            scanIdAtCheckStart !== scanRequestIdRef.current
+          ) {
+            return;
+          }
+
+          const entryPrompt =
+            objectDetected === true
+              ? VISION_ENTRY_PROMPTS.cameraObjectDetected[activeLang]
+              : objectDetected === false
+                ? VISION_ENTRY_PROMPTS.cameraNoObjectDetected[activeLang]
+                : VISION_ENTRY_PROMPTS.cameraReady[activeLang];
+          speakAndResume(entryPrompt, 'vision-entry-prompt');
         }
       } catch (err) {
         if (isUnmountedRef.current) return;
@@ -565,19 +589,17 @@ export default function VisionAssistantPage() {
 
         if (!hasSpokenEntryRef.current && settings.voiceAssistantEnabled) {
           hasSpokenEntryRef.current = true;
-          void speech.speak(VISION_ENTRY_PROMPTS.cameraUnavailable[activeLang], {
-            language: settings.speechLanguage,
-            id: 'vision-entry-fallback',
-          });
+          speakAndResume(
+            VISION_ENTRY_PROMPTS.cameraUnavailable[activeLang],
+            'vision-entry-fallback'
+          );
         }
       }
     },
     [
       activeLang,
-      micSupported,
-      settings.speechLanguage,
       settings.voiceAssistantEnabled,
-      speech,
+      speakAndResume,
       stopCamera,
     ]
   );
@@ -590,6 +612,8 @@ export default function VisionAssistantPage() {
 
     return () => {
       isUnmountedRef.current = true;
+      scanRequestIdRef.current += 1;
+      scanAbortControllerRef.current?.abort();
       micRef.current?.abort();
       stopCameraStream(streamRef.current);
       streamRef.current = null;
@@ -1003,10 +1027,7 @@ export default function VisionAssistantPage() {
                   type="button"
                   data-testid="vision-replay-btn"
                   onClick={() =>
-                    void speech.speak(scanResult.spokenReport, {
-                      language: settings.speechLanguage,
-                      id: 'vision-replay',
-                    })
+                    speakAndResume(scanResult.description, 'vision-replay')
                   }
                   className="btn-ac btn-ac-secondary btn-ac-sm px-3.5 text-xs"
                 >
@@ -1016,7 +1037,7 @@ export default function VisionAssistantPage() {
 
                 <button
                   type="button"
-                  onClick={() => speech.stop()}
+                  onClick={stopAssistantSpeech}
                   disabled={!speech.isSpeaking && !speech.isLoadingAudio}
                   className="btn-ac btn-ac-surface btn-ac-sm px-3.5 text-xs"
                 >

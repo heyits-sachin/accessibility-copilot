@@ -105,14 +105,45 @@ export const STARTUP_VOICE_PROMPT: Record<SpokenLanguage, string> = {
     'Hello! Welcome to Accessibility Copilot. Vision support can help if you are blind or have low vision and want to understand what is around you. Communication support can help if you have difficulty hearing or need help with speech. Reading support can help if you have dyslexia or difficulty reading, writing, or understanding text. You can speak your need or choose from the options shown below.',
 };
 
+export function isAssistantSpeechEcho(
+  heardText: string,
+  spokenText: string
+): boolean {
+  const normalize = (text: string) =>
+    text
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+  const heard = normalize(heardText);
+  const spoken = normalize(spokenText);
+  return Boolean(heard && spoken && ` ${spoken} `.includes(` ${heard} `));
+}
+
 export const VISION_ENTRY_PROMPTS = {
   cameraReady: {
     hinglish:
-      'Camera chalu ho gaya hai. Aapko jo scan karna hai, camera uski taraf karein aur Scan Karein button dabayein ya bolein Scan karo.',
+      'Camera chalu hai. Jis cheez ko samajhna hai use camera ke saamne rakhein. Meri baat ke baad scan karo boliye.',
     hindi:
-      'कैमरा चालू हो गया है। आपको जो स्कैन करना है, कैमरा उसकी तरफ करें और स्कैन करें बटन दबाएं या बोलें स्कैन करो।',
+      'कैमरा चालू है। जिस चीज़ को समझना है उसे कैमरे के सामने रखें। मेरी बात के बाद स्कैन करो कहें।',
     english:
-      'Camera is now active. Point your camera at whatever you want to scan, then press Scan Now or say Scan.',
+      'The camera is ready. Point it at something you want to understand. After I finish speaking, say scan.',
+  } as Record<SpokenLanguage, string>,
+  cameraObjectDetected: {
+    hinglish:
+      'Camera mein ek object dikh raha hai. Agar iska description chahiye, meri baat ke baad scan karo boliye.',
+    hindi:
+      'कैमरे में एक चीज़ दिखाई दे रही है। इसका विवरण पाने के लिए मेरी बात के बाद स्कैन करो कहें।',
+    english:
+      'I can see an object in the camera. To hear its description, say scan after I finish speaking.',
+  } as Record<SpokenLanguage, string>,
+  cameraNoObjectDetected: {
+    hinglish:
+      'Abhi camera mein koi saaf object nahi dikh raha. Kisi cheez ko camera ke saamne rakhein; meri baat ke baad scan karo boliye.',
+    hindi:
+      'अभी कैमरे में कोई साफ़ चीज़ दिखाई नहीं दे रही। किसी चीज़ को कैमरे के सामने रखें, फिर मेरी बात के बाद स्कैन करो कहें।',
+    english:
+      'I cannot see a clear object yet. Point the camera at something, then say scan after I finish speaking.',
   } as Record<SpokenLanguage, string>,
   cameraUnavailable: {
     hinglish:
@@ -144,11 +175,21 @@ const STARTUP_MATCH_RULES: Array<{
       'dikhai',
       'camera',
       'vision',
+      'vision help',
+      'visual help',
       'scan',
       'blind',
       'low vision',
+      'cant see',
+      "can't see",
+      'cannot see',
+      'hard to see',
+      'see clearly',
       'see around',
+      'look around',
+      'see what is around',
       'things around',
+      'what is around me',
       'surroundings',
       'pehla',
       'pehle',
@@ -181,6 +222,9 @@ const STARTUP_MATCH_RULES: Array<{
       'pareshani',
       'deaf',
       'hearing',
+      'hard of hearing',
+      'hearing problem',
+      'hearing difficulty',
       'sign language',
       'sign',
       'two way',
@@ -189,6 +233,10 @@ const STARTUP_MATCH_RULES: Array<{
       'speaking',
       'cannot hear',
       'cannot speak',
+      "can't hear",
+      'cant hear',
+      'need sign',
+      'communication help',
       'mute',
       'dusra',
       'doosra',
@@ -216,10 +264,15 @@ const STARTUP_MATCH_RULES: Array<{
       'padhne',
       'padhna',
       'dyslexia',
+      'dyslexic',
       'reading',
+      'read',
       'writing',
+      'write',
       'understand',
       'understanding',
+      'reading help',
+      'writing help',
       'text problem',
       'tisra',
       'teesra',
@@ -314,10 +367,10 @@ export function matchVisionVoiceCommand(
 
   // Generic scan commands -> full surroundings scan
   const isGenericScan =
-    /^(please )?(scan|scan karo|scan karein|scan now|scan surroundings|scan the surroundings|describe|aas paas kya hai|mere saamne kya hai|saamne kya hai|ye kya hai|yeh kya hai|kya hai|what is around me|what is in front of me|what s in front of me|what is this|what s this|what is that|what s that|what am i looking at|what do you see|tell me what you see|dekho|batao)$/i.test(
+    /^(please )?(scan|scan karo|scan karein|scan now|scan surroundings|scan the surroundings|scan (this|that|it|the object|the item|this object|this item)|describe|aas paas kya hai|mere saamne kya hai|saamne kya hai|ye kya hai|yeh kya hai|kya hai|what is around me|what is in front of me|what s in front of me|what is this|what s this|what is that|what s that|what am i looking at|what do you see|tell me what you see|dekho|batao)$/i.test(
       lower
     ) ||
-    /^(स्कैन|स्कैन करो|स्कैन करें|मेरे सामने क्या है|सामने क्या है|आसपास क्या है|ये क्या है|यह क्या है|ये क्या चीज़ है|यह क्या चीज़ है)$/.test(
+    /^(स्कैन|स्कैन करो|स्कैन करें|इसे स्कैन करो|इसको स्कैन करो|मेरे सामने क्या है|सामने क्या है|आसपास क्या है|ये क्या है|यह क्या है|ये क्या चीज़ है|यह क्या चीज़ है)$/.test(
       lower
     );
 

@@ -39,8 +39,8 @@ interface CameraSignPanelProps {
   onSpeakText: (text: string) => void;
 }
 
-const SAMPLE_INTERVAL_MS = 520;
-const MAX_BUFFER_FRAMES = 8;
+const SAMPLE_INTERVAL_MS = 300;
+const MAX_BUFFER_FRAMES = 5;
 
 export default function CameraSignPanel({
   signLanguage,
@@ -691,7 +691,7 @@ export default function CameraSignPanel({
           ) : (
             <div className="flex items-center justify-between gap-4 text-sm text-[#777D87]">
               <span>
-                Start the camera and tap <strong className="text-[#24262B]">Start Signing</strong>. Up to 6 frames are analyzed together for accurate hand and facial interpretation.
+                Start the camera and tap <strong className="text-[#24262B]">Start Signing</strong>. Up to 5 frames are analyzed together for hand and facial interpretation.
               </span>
             </div>
           )}
